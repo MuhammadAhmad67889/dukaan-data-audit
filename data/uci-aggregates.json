@@ -1,0 +1,172 @@
+{
+  "source": "UCI Online Retail (UK, Dec 2010-Dec 2011, CC BY 4.0)",
+  "rows": {
+    "total_rows": 541909,
+    "clean_rows": 392692,
+    "quarantined_rows": 149217,
+    "reasons": {
+      "cancellation": 9288,
+      "exact_duplicate": 5268,
+      "missing_customer": 135080,
+      "zero_or_negative_price": 2517,
+      "negative_quantity": 1336
+    }
+  },
+  "reconciliation": {
+    "raw_revenue": "9747747.93",
+    "clean_revenue": "8887208.89",
+    "held_back_revenue": "860539.04",
+    "difference": "0.00",
+    "unreadable_rows": "0",
+    "status": "balanced"
+  },
+  "clean_sales": {
+    "revenue": "8887208.89",
+    "orders": "18532",
+    "customers": "4338",
+    "repeat_customers": "2845",
+    "repeat_customer_pct": "65.6",
+    "units": "5152002",
+    "average_order_value": "479.56"
+  },
+  "revenue_by_month": [
+    {
+      "month": "2010-12",
+      "revenue": "570422.73"
+    },
+    {
+      "month": "2011-01",
+      "revenue": "568101.31"
+    },
+    {
+      "month": "2011-02",
+      "revenue": "446084.92"
+    },
+    {
+      "month": "2011-03",
+      "revenue": "594081.76"
+    },
+    {
+      "month": "2011-04",
+      "revenue": "468374.33"
+    },
+    {
+      "month": "2011-05",
+      "revenue": "677355.15"
+    },
+    {
+      "month": "2011-06",
+      "revenue": "660046.05"
+    },
+    {
+      "month": "2011-07",
+      "revenue": "598962.90"
+    },
+    {
+      "month": "2011-08",
+      "revenue": "644051.04"
+    },
+    {
+      "month": "2011-09",
+      "revenue": "950690.20"
+    },
+    {
+      "month": "2011-10",
+      "revenue": "1035642.45"
+    },
+    {
+      "month": "2011-11",
+      "revenue": "1156205.61"
+    },
+    {
+      "month": "2011-12",
+      "revenue": "517190.44"
+    }
+  ],
+  "top_countries": [
+    {
+      "country": "United Kingdom",
+      "revenue": "7285024.64"
+    },
+    {
+      "country": "Netherlands",
+      "revenue": "285446.34"
+    },
+    {
+      "country": "EIRE",
+      "revenue": "265262.46"
+    },
+    {
+      "country": "Germany",
+      "revenue": "228678.40"
+    },
+    {
+      "country": "France",
+      "revenue": "208934.31"
+    }
+  ],
+  "top_products": [
+    {
+      "stock_code": "23843",
+      "description": "PAPER CRAFT , LITTLE BIRDIE",
+      "revenue": "168469.60",
+      "units": "80995"
+    },
+    {
+      "stock_code": "22423",
+      "description": "REGENCY CAKESTAND 3 TIER",
+      "revenue": "142264.75",
+      "units": "12374"
+    },
+    {
+      "stock_code": "85123A",
+      "description": "WHITE HANGING HEART T-LIGHT HOLDER",
+      "revenue": "100547.45",
+      "units": "36763"
+    },
+    {
+      "stock_code": "85099B",
+      "description": "JUMBO BAG RED RETROSPOT",
+      "revenue": "85040.54",
+      "units": "46078"
+    },
+    {
+      "stock_code": "23166",
+      "description": "MEDIUM CERAMIC TOP STORAGE JAR",
+      "revenue": "81416.73",
+      "units": "77916"
+    }
+  ],
+  "rfm_segments": [
+    {
+      "segment": "champion",
+      "customers": 948,
+      "revenue": "5535558.82"
+    },
+    {
+      "segment": "loyal",
+      "customers": 554,
+      "revenue": "1351076.12"
+    },
+    {
+      "segment": "regular",
+      "customers": 940,
+      "revenue": "696903.17"
+    },
+    {
+      "segment": "gone quiet",
+      "customers": 1281,
+      "revenue": "656541.06"
+    },
+    {
+      "segment": "new",
+      "customers": 443,
+      "revenue": "383687.11"
+    },
+    {
+      "segment": "at risk",
+      "customers": 172,
+      "revenue": "263442.61"
+    }
+  ]
+}
