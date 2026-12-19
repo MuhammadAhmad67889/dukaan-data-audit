@@ -1,0 +1,8 @@
+services:
+  - type: web
+    name: dukaan-data-audit
+    runtime: python
+    plan: free
+    buildCommand: "true"
+    startCommand: python3 web.py
+    healthCheckPath: /healthz
