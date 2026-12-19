@@ -7,6 +7,8 @@ reason kept on each row. Nothing is deleted silently: clean rows power
 the sales numbers, held-back rows stay visible so they can be fixed
 and re-imported.
 
+![Audit report](docs/report.png)
+
 ## Run it
 
 Web page: `python3 web.py`, then open http://127.0.0.1:8000. Pick a
@@ -21,20 +23,32 @@ Command line, same engine so both always agree:
 Exit codes: 0 balanced, 2 the file cannot be audited, 3 some rows had
 no readable quantity or price so the reconciliation is incomplete.
 
-Tests: `python3 -m unittest`
+Tests: `python3 -m unittest` (76 tests, no dependencies beyond
+Python 3.10+).
 
-No dependencies beyond Python 3.10+.
+Deploy: import the repo into Vercel (the WSGI entry point is
+`api/index.py`, routes are in `vercel.json`) or use the free Render
+service in `render.yaml`. No environment variables, no database.
 
 ## How it works
 
-Every row is clean or held back, exactly once. A row can carry several
-reasons: cancelled invoice (invoice number starting with C, the UCI
-convention), negative or zero quantity, missing customer, missing
-invoice, zero/negative price, unreadable quantity/price/date, or an
-exact duplicate of an earlier row. Same invoice and product with
-different values is a normal repeated line, not a duplicate.
+```
+CSV text ──> ingestion ──> rules ──> clean rows ──> metrics + RFM
+ (web/CLI)   aliases,      every row    held-back ──> reasons,
+             delimiters    lands once   reconciliation, exports
+```
 
-Money is Decimal, rounded to cents per line. The reconciliation sums
+Every row is clean or held back, exactly once. A row can carry several
+reasons: cancelled invoice (invoice number like C536379, the UCI
+convention), negative or zero quantity, missing customer, missing
+invoice, zero/negative price, unreadable quantity/price/date, a row
+with missing or extra fields, or an exact duplicate of an earlier row.
+Same invoice and product with different values is a normal repeated
+line, not a duplicate.
+
+Money is Decimal, rounded to cents per line. Prices with a currency
+symbol, thousands separators, or a decimal comma (12,50) are read;
+malformed groupings are flagged, not guessed. The reconciliation sums
 raw, clean and held-back revenue independently and shows the
 difference: raw = clean + held back, or it says incomplete when a row
 has no readable money value.
@@ -44,7 +58,14 @@ revenue and RFM segments use clean rows only, so a duplicate or
 cancellation cannot fake a best seller. RFM recency counts back from
 the day after the newest clean order in the file, and segments need at
 least five dated customers; on a tiny file the numbers show without a
-segment. Exports neutralise spreadsheet formula injection.
+segment. Exports neutralise spreadsheet formula injection, uploads are
+rate-limited, and the page sends a strict content security policy.
+
+Decisions worth knowing: zero dependencies on purpose, so there is
+nothing to audit but this code; one engine for web and CLI, so they
+cannot disagree; no stored history, because shop data should not sit
+on a demo server. Slash dates are read month-first (01/02/2026 is
+2 January), matching the UCI export.
 
 ## Demo data and real results
 
@@ -59,10 +80,13 @@ cancellations, 5,268 exact duplicates), clean revenue 8,887,208.89 of
 customers, 65.6% repeat. Currency is whatever the file uses; the UCI
 set is pounds.
 
+On a small cloud VM, parsing and auditing a 4.9 MB, 70,000-row file
+takes about 5 seconds; the 5 MB cap keeps a single request bounded.
+
 ## Limits
 
 One file at a time, no accounts, no stored history. Column names must
-match the UCI shape or a known alias; unknown layouts are reported,
-not guessed. Dates are read in a few common formats. Deployment is
-prepared for a free Python web host (`render.yaml`, health check at
-`/healthz`); styling is inlined, so the page works offline too.
+match the UCI shape or a known alias (the page lists them); unknown
+layouts are reported, not guessed. Dates are read in common formats,
+with the timezone taken as written. Very large exports should be
+split by period before auditing.
