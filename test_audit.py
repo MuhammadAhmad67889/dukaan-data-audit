@@ -1,11 +1,18 @@
 import csv
+import io
+import json
 import os
+import random
+import subprocess
+import sys
 import tempfile
 import unittest
 from decimal import Decimal
 
 from audit import (
+    REASON_LABELS,
     audit_rows,
+    clean_csv,
     count_reasons,
     customer_rfm,
     customer_totals,
@@ -14,10 +21,19 @@ from audit import (
     format_sales_summary,
     format_product_totals,
     format_summary,
+    parse_csv_text,
     product_totals,
+    quarantine_csv,
+    read_date,
+    read_decimal,
     read_rows,
     reconciliation,
+    revenue_by_country,
+    revenue_by_month,
+    rfm_segments,
+    row_revenue,
     sales_summary,
+    score_by_rank,
     summarize,
     write_quarantine,
 )
@@ -64,7 +80,11 @@ class AuditFixtureTest(unittest.TestCase):
         self.assertEqual(len(result["clean"]), 1)
         counts = count_reasons(result["quarantined"])
         self.assertEqual(counts["unreadable_quantity"], 1)
-        self.assertEqual(counts["unreadable_price"], 1)
+        # A £ price is a readable price now; that row is held back
+        # for its missing invoice, customer and date instead.
+        self.assertNotIn("unreadable_price", counts)
+        self.assertEqual(counts["missing_invoice"], 1)
+        self.assertEqual(counts["unreadable_date"], 2)
         self.assertEqual(counts["missing_customer"], 1)
 
 
@@ -184,10 +204,6 @@ class AuditFixtureTest(unittest.TestCase):
         self.assertIn("Repeat customers: 1", text)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class IngestionAndSafetyTests(unittest.TestCase):
     HEADER = ("InvoiceNo,StockCode,Description,Quantity,InvoiceDate,"
               "UnitPrice,CustomerID,Country")
@@ -259,3 +275,436 @@ class IngestionAndSafetyTests(unittest.TestCase):
                          [{"month": "2010-12", "revenue": Decimal("62.04")}])
         self.assertEqual(revenue_by_country(result["clean"])[0]["revenue"],
                          Decimal("62.04"))
+
+
+HEADER = ("InvoiceNo,StockCode,Description,Quantity,InvoiceDate,"
+          "UnitPrice,CustomerID,Country")
+
+
+def make_row(**overrides):
+    row = {"InvoiceNo": "1001", "StockCode": "A1", "Description": "Lantern",
+           "Quantity": "2", "InvoiceDate": "2026-12-01",
+           "UnitPrice": "5.00", "CustomerID": "17850", "Country": "UK"}
+    row.update(overrides)
+    return row
+
+
+class ReadDecimalTests(unittest.TestCase):
+    def test_currency_at_either_end(self):
+        for text, expected in [
+                ("£3", "3"), ("3£", "3"), ("$1,234.56", "1234.56"),
+                ("1.234,56 €", "1234.56"), ("€12,50", "12.50"),
+                ("-£5", "-5"), ("£-5", "-5"), ("5 €", "5")]:
+            self.assertEqual(read_decimal(text), Decimal(expected), text)
+
+    def test_thousands_separators_must_be_real_groups(self):
+        self.assertEqual(read_decimal("1,234,567.89"), Decimal("1234567.89"))
+        self.assertEqual(read_decimal("1.234.567,89"), Decimal("1234567.89"))
+        self.assertEqual(read_decimal("1 234,56"), Decimal("1234.56"))
+        self.assertEqual(read_decimal("12,34,567"), Decimal("1234567"))
+        # A mistyped grouping is unreadable, not quietly joined up.
+        self.assertIsNone(read_decimal("12,34,56"))
+        self.assertIsNone(read_decimal("12 34"))
+        self.assertIsNone(read_decimal("1,23.45"))
+
+    def test_decimal_comma_only_when_unambiguous(self):
+        self.assertEqual(read_decimal("12,50"), Decimal("12.50"))
+        self.assertEqual(read_decimal("1.234,56"), Decimal("1234.56"))
+        self.assertEqual(read_decimal("0,123"), Decimal("0.123"))
+        self.assertEqual(read_decimal("1234,567"), Decimal("1234.567"))
+        # The ambiguous one keeps its long-standing reading.
+        self.assertEqual(read_decimal("1,234"), Decimal("1234"))
+
+    def test_decimal_comma_in_semicolon_and_quoted_comma_files(self):
+        semicolon = parse_csv_text(
+            HEADER.replace(",", ";") + "\n"
+            "1;A1;Lantern;2;2026-12-01;12,50;17850;UK\n")
+        result = audit_rows(semicolon)
+        self.assertEqual(len(result["clean"]), 1)
+        self.assertEqual(sales_summary(result["clean"])["revenue"],
+                         Decimal("25.00"))
+        quoted = parse_csv_text(
+            HEADER + '\n1,A1,Lantern,2,2026-12-01,"12,50",17850,UK\n')
+        self.assertEqual(len(audit_rows(quoted)["clean"]), 1)
+        # Unquoted in a comma file it is an extra field, not a price.
+        unquoted = parse_csv_text(
+            HEADER + "\n1,A1,Lantern,2,2026-12-01,12,50,17850,UK\n")
+        held = audit_rows(unquoted)["quarantined"]
+        self.assertEqual(held[0]["reasons"], ["partial_row"])
+
+    def test_parentheses_mean_negative(self):
+        self.assertEqual(read_decimal("(12.50)"), Decimal("-12.50"))
+        self.assertEqual(read_decimal("(£12,50)"), Decimal("-12.50"))
+        self.assertIsNone(read_decimal("(-12.50)"))
+        self.assertIsNone(read_decimal("(12.50"))
+
+    def test_absurd_magnitudes_are_unreadable_not_crashes(self):
+        self.assertEqual(read_decimal("1e15"), Decimal("1e15"))
+        self.assertIsNone(read_decimal("1000000000000001"))
+        self.assertIsNone(read_decimal("1e999"))
+        self.assertIsNone(read_decimal("9" * 100))
+        result = audit_rows([make_row(UnitPrice="1e999")])
+        self.assertEqual(result["quarantined"][0]["reasons"],
+                         ["unreadable_price"])
+        self.assertEqual(reconciliation(result)["status"], "incomplete")
+
+    def test_readable_sides_can_still_overflow_the_product(self):
+        row = make_row(Quantity="1e15", UnitPrice="1e15")
+        self.assertIsNone(row_revenue(row))
+        reconciled = reconciliation(audit_rows([row]))
+        self.assertEqual(reconciled["unreadable_rows"], 1)
+        self.assertEqual(reconciled["status"], "incomplete")
+
+    def test_other_unreadable_shapes(self):
+        for text in ["", " ", None, "two", "£", "£$5", "5££", "--5",
+                     "1_000", "NaN", "Infinity", "1,5e3"]:
+            self.assertIsNone(read_decimal(text), text)
+
+    def test_repeated_values_come_from_the_cache(self):
+        # Identity, not just equality, shows the second read was cached.
+        self.assertIs(read_decimal("£9.97"), read_decimal("£9.97"))
+        self.assertIs(read_date("2026-12-03"), read_date("2026-12-03"))
+
+
+class ReadDateTests(unittest.TestCase):
+    def test_new_date_shapes(self):
+        cases = {
+            "2026-12-01T10:30": (2026, 12, 1, 10, 30),
+            "2026-12-01T10:30:45": (2026, 12, 1, 10, 30),
+            "2026-12-01T10:30:45.5": (2026, 12, 1, 10, 30),
+            "01-Dec-2026": (2026, 12, 1, 0, 0),
+            "1-Dec-2026 09:15": (2026, 12, 1, 9, 15),
+            "2026/12/01": (2026, 12, 1, 0, 0),
+            "2026/12/01 09:15": (2026, 12, 1, 9, 15),
+        }
+        for text, expected in cases.items():
+            parsed = read_date(text)
+            self.assertEqual(
+                (parsed.year, parsed.month, parsed.day,
+                 parsed.hour, parsed.minute), expected, text)
+
+    def test_timezone_offset_keeps_the_date_as_written(self):
+        # Applying the offset would move this into December; the
+        # invoice day is the day that counts for the month rollup.
+        parsed = read_date("2026-11-30T23:30:00-05:00")
+        self.assertEqual((parsed.month, parsed.day), (11, 30))
+        self.assertIsNone(parsed.tzinfo)
+        self.assertEqual(read_date("2026-12-01T10:30:00+05:00").day, 1)
+        self.assertEqual(read_date("2026-12-01T10:30:00Z").day, 1)
+        self.assertEqual(read_date("2026-12-01 10:30+0500").day, 1)
+
+    def test_ambiguous_slash_dates_stay_month_first(self):
+        self.assertEqual(read_date("01/02/2026").month, 1)
+        self.assertEqual(read_date("01/02/2026").day, 2)
+        # Day-first is reached only when month-first is impossible.
+        self.assertEqual(read_date("13/02/2026").month, 2)
+        self.assertEqual(read_date("13/02/2026").day, 13)
+
+
+class CancellationPartialAndDuplicateTests(unittest.TestCase):
+    def test_only_c_followed_by_a_digit_is_a_cancellation(self):
+        self.assertEqual(len(audit_rows(
+            [make_row(InvoiceNo="CUST-1")])["clean"]), 1)
+        self.assertEqual(len(audit_rows(
+            [make_row(InvoiceNo="C-123")])["clean"]), 1)
+        held = audit_rows([make_row(InvoiceNo="CUST-1", Quantity="-1")])
+        self.assertEqual(held["quarantined"][0]["reasons"],
+                         ["negative_quantity"])
+        for invoice in ("C536379", "c536379"):
+            held = audit_rows([make_row(InvoiceNo=invoice, Quantity="-2")])
+            self.assertEqual(held["quarantined"][0]["reasons"],
+                             ["cancellation"], invoice)
+
+    def test_extra_and_missing_fields_are_partial_rows(self):
+        extra = parse_csv_text(
+            HEADER + "\n1001,A1,Lantern,2,2026-12-01,5.00,17850,UK,SURPLUS\n")
+        result = audit_rows(extra)
+        self.assertEqual(result["quarantined"][0]["reasons"], ["partial_row"])
+        # The surplus value survives the audit instead of vanishing.
+        self.assertEqual(result["quarantined"][0]["row"]["_extra_fields"],
+                         ["SURPLUS"])
+        self.assertEqual(REASON_LABELS["partial_row"],
+                         "Row has missing or extra fields")
+
+        short = parse_csv_text(
+            HEADER + "\n1001,A1,Lantern,2,2026-12-01,5.00,17850\n")
+        self.assertEqual(audit_rows(short)["quarantined"][0]["reasons"],
+                         ["partial_row"])
+        # A present-but-empty last field is not a partial row.
+        empty_last = parse_csv_text(
+            HEADER + "\n1001,A1,Lantern,2,2026-12-01,5.00,17850,\n")
+        self.assertEqual(len(audit_rows(empty_last)["clean"]), 1)
+
+    def test_partial_rows_still_export(self):
+        rows = parse_csv_text(
+            HEADER + "\n1001,A1,Lantern,2,2026-12-01,5.00,17850,UK,SURPLUS\n"
+            "1002,A1,Lantern,1,2026-12-01,5.00,17850,UK\n")
+        result = audit_rows(rows)
+        exported = list(csv.DictReader(io.StringIO(quarantine_csv(result))))
+        self.assertEqual(len(exported), 1)
+        self.assertEqual(exported[0]["reasons"], "partial_row")
+        self.assertEqual(exported[0]["InvoiceNo"], "1001")
+        clean = list(csv.DictReader(io.StringIO(clean_csv(result))))
+        self.assertEqual([row["InvoiceNo"] for row in clean], ["1002"])
+
+    def test_duplicate_ignores_spacing_and_customer_dot_zero(self):
+        rows = [make_row(),
+                make_row(InvoiceNo=" 1001 ", Description="  Lantern ",
+                         CustomerID="17850.0")]
+        result = audit_rows(rows)
+        self.assertEqual(len(result["clean"]), 1)
+        self.assertEqual(result["quarantined"][0]["reasons"],
+                         ["exact_duplicate"])
+
+    def test_duplicate_stays_exact_otherwise(self):
+        # 2.0 is not 2, and letter case counts: neither is a duplicate.
+        for changed in ({"Quantity": "2.0"}, {"Description": "lantern"},
+                        {"UnitPrice": "5.0"}):
+            result = audit_rows([make_row(), make_row(**changed)])
+            self.assertEqual(len(result["clean"]), 2, changed)
+
+    def test_partial_row_is_not_a_duplicate_of_a_whole_row(self):
+        whole = parse_csv_text(
+            HEADER + "\n1001,A1,Lantern,2,2026-12-01,5.00,17850,\n")
+        short = parse_csv_text(
+            HEADER + "\n1001,A1,Lantern,2,2026-12-01,5.00,17850\n")
+        result = audit_rows(whole + short)
+        self.assertEqual(len(result["clean"]), 1)
+        self.assertEqual(result["quarantined"][0]["reasons"], ["partial_row"])
+
+
+class ScoreByRankTests(unittest.TestCase):
+    @staticmethod
+    def brute_force(values, higher_is_better):
+        if len(set(values)) <= 1:
+            return {value: 3 for value in set(values)}
+        scores = {}
+        for value in set(values):
+            worse = sum(1 for other in values
+                        if (other < value if higher_is_better
+                            else other > value))
+            scores[value] = 1 + round(4 * worse / max(len(values) - 1, 1))
+        return scores
+
+    def test_matches_brute_force_on_random_values(self):
+        rng = random.Random(20261219)
+        for size in (0, 1, 2, 5, 50, 300):
+            for _ in range(20):
+                # A small range forces the ties that ranking must share.
+                values = [rng.randint(0, 6) for _ in range(size)]
+                for higher in (True, False):
+                    self.assertEqual(
+                        score_by_rank(values, higher),
+                        self.brute_force(values, higher),
+                        (values, higher))
+
+
+class RandomRowsInvariantTests(unittest.TestCase):
+    @staticmethod
+    def random_rows(seed, count=300):
+        rng = random.Random(seed)
+        rows = []
+        for index in range(count):
+            if rows and rng.random() < 0.1:
+                rows.append(dict(rng.choice(rows)))  # exact duplicate
+                continue
+            row = make_row(
+                InvoiceNo=rng.choice(
+                    [str(1000 + index), "C" + str(1000 + index),
+                     "CUST-" + str(index), ""]),
+                StockCode=rng.choice(["A1", "B2", "71053"]),
+                Quantity=rng.choice(
+                    ["1", "2", "3", "0", "-1", "2.0", "", "two"]),
+                InvoiceDate=rng.choice(
+                    ["2026-11-15", "2026-12-01T10:00+05:00",
+                     "01-Dec-2026", "2026/12/02", "", "not-a-date"]),
+                UnitPrice=rng.choice(
+                    ["0.10", "2.55", "0", "-1.00", "£3.50", "12,50",
+                     "", "bad"]),
+                CustomerID=rng.choice(
+                    ["17850", "17850.0", "13047", "14646", "", " 13047 "]),
+                Country=rng.choice(["UK", "France", ""]),
+            )
+            if rng.random() < 0.05:
+                row["_partial_row"] = True
+                row["_extra_fields"] = ["SURPLUS"]
+            rows.append(row)
+        return rows
+
+    def test_invariants_hold_for_seeded_random_rows(self):
+        for seed in (1, 7, 42, 2026, 9999):
+            with self.subTest(seed=seed):
+                rows = self.random_rows(seed)
+                result = audit_rows(rows)
+                clean, held = result["clean"], result["quarantined"]
+
+                # Every row lands exactly once, held rows say why.
+                self.assertEqual(len(clean) + len(held), len(rows))
+                for item in held:
+                    self.assertTrue(item["reasons"])
+                    self.assertLessEqual(set(item["reasons"]),
+                                         set(REASON_LABELS))
+                # Clean rows stay clean on their own.
+                self.assertEqual(
+                    len(audit_rows(clean)["clean"]), len(clean))
+
+                reconciled = reconciliation(result)
+                self.assertEqual(reconciled["difference"], Decimal("0.00"))
+                self.assertEqual(
+                    reconciled["raw_revenue"],
+                    reconciled["clean_revenue"]
+                    + reconciled["held_back_revenue"])
+                unreadable = sum(1 for row in rows
+                                 if row_revenue(row) is None)
+                self.assertEqual(reconciled["unreadable_rows"], unreadable)
+                self.assertEqual(
+                    reconciled["status"],
+                    "incomplete" if unreadable else "balanced")
+
+                clean_revenue = reconciled["clean_revenue"]
+                self.assertEqual(sales_summary(clean)["revenue"],
+                                 clean_revenue)
+                # Each rollup is a different grouping of the same
+                # clean money, so each must sum back to it.
+                self.assertEqual(
+                    sum(p["revenue"] for p in product_totals(clean)),
+                    clean_revenue)
+                self.assertEqual(
+                    sum(c["revenue"] for c in customer_totals(clean)),
+                    clean_revenue)
+                self.assertEqual(
+                    sum(m["revenue"] for m in revenue_by_month(clean)),
+                    clean_revenue)
+                self.assertEqual(
+                    sum(c["revenue"] for c in revenue_by_country(clean)),
+                    clean_revenue)
+                rfm = customer_rfm(clean)
+                self.assertEqual(sum(r["monetary"] for r in rfm),
+                                 clean_revenue)
+                if rfm and all(r["segment"] for r in rfm):
+                    segments = rfm_segments(rfm)
+                    self.assertEqual(
+                        sum(s["revenue"] for s in segments), clean_revenue)
+                    self.assertEqual(
+                        sum(s["customers"] for s in segments), len(rfm))
+
+                exported_clean = list(csv.DictReader(
+                    io.StringIO(clean_csv(result))))
+                exported_held = list(csv.DictReader(
+                    io.StringIO(quarantine_csv(result))))
+                self.assertEqual(len(exported_clean), len(clean))
+                self.assertEqual(len(exported_held), len(held))
+
+
+class CliTests(unittest.TestCase):
+    AUDIT_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "audit.py")
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, self.AUDIT_PY, *args],
+            capture_output=True, text=True, timeout=60)
+
+    @staticmethod
+    def write(folder, name, text):
+        path = os.path.join(folder, name)
+        with open(path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        return path
+
+    def test_exit_zero_and_output_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            sales = self.write(folder, "sales.csv", HEADER + "\n"
+                               "1001,A1,Lantern,2,2026-12-01,5.00,17850,UK\n"
+                               "C1002,A1,Lantern,-1,2026-12-01,5.00,17850,UK\n")
+            quarantine = os.path.join(folder, "held.csv")
+            clean = os.path.join(folder, "clean.csv")
+            report = os.path.join(folder, "report.json")
+            run = self.run_cli(sales, quarantine,
+                               "--clean", clean, "--report", report)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("Total rows: 2", run.stdout)
+            with open(quarantine, newline="", encoding="utf-8") as handle:
+                held = list(csv.DictReader(handle))
+            self.assertEqual([row["reasons"] for row in held],
+                             ["cancellation"])
+            with open(clean, newline="", encoding="utf-8") as handle:
+                self.assertEqual(len(list(csv.DictReader(handle))), 1)
+            with open(report, encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle)["clean_sales"]["revenue"],
+                                 "10.00")
+
+    def test_exit_two_when_the_file_cannot_be_audited(self):
+        with tempfile.TemporaryDirectory() as folder:
+            missing = self.run_cli(os.path.join(folder, "nope.csv"))
+            self.assertEqual(missing.returncode, 2)
+            self.assertIn("Cannot audit this file", missing.stdout)
+            bad = self.write(folder, "bad.csv", "InvoiceNo,Quantity\n1,2\n")
+            run = self.run_cli(bad)
+            self.assertEqual(run.returncode, 2)
+            self.assertIn("Missing required column", run.stdout)
+
+    def test_exit_three_when_money_cannot_be_read(self):
+        with tempfile.TemporaryDirectory() as folder:
+            sales = self.write(folder, "sales.csv", HEADER + "\n"
+                               "1001,A1,Lantern,2,2026-12-01,bad,17850,UK\n")
+            quarantine = os.path.join(folder, "held.csv")
+            run = self.run_cli(sales, quarantine)
+            self.assertEqual(run.returncode, 3, run.stderr)
+            self.assertIn("incomplete", run.stdout)
+            with open(quarantine, encoding="utf-8") as handle:
+                self.assertIn("unreadable_price", handle.read())
+
+
+class UciGoldenTests(unittest.TestCase):
+    DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+
+    def test_aggregates_are_internally_consistent(self):
+        with open(os.path.join(self.DATA, "uci-aggregates.json"),
+                  encoding="utf-8") as handle:
+            aggregates = json.load(handle)
+        rows = aggregates["rows"]
+        self.assertEqual(rows["clean_rows"] + rows["quarantined_rows"],
+                         rows["total_rows"])
+        reconciled = aggregates["reconciliation"]
+        clean = Decimal(reconciled["clean_revenue"])
+        self.assertEqual(clean + Decimal(reconciled["held_back_revenue"]),
+                         Decimal(reconciled["raw_revenue"]))
+        self.assertEqual(Decimal(reconciled["difference"]), Decimal("0.00"))
+        self.assertEqual(
+            sum(Decimal(month["revenue"])
+                for month in aggregates["revenue_by_month"]), clean)
+        segments = aggregates["rfm_segments"]
+        self.assertEqual(
+            sum(Decimal(segment["revenue"]) for segment in segments), clean)
+        self.assertEqual(
+            sum(segment["customers"] for segment in segments),
+            int(aggregates["clean_sales"]["customers"]))
+
+    def test_sample_audits_cleanly_with_partition_invariant(self):
+        rows = read_rows(os.path.join(self.DATA, "uci-sample.csv"))
+        result = audit_rows(rows)
+        self.assertEqual(
+            len(result["clean"]) + len(result["quarantined"]), len(rows))
+        # The sample is well-formed, so the new partial-row rule
+        # must not move any of its rows.
+        self.assertNotIn("partial_row",
+                         count_reasons(result["quarantined"]))
+        reconciled = reconciliation(result)
+        self.assertEqual(reconciled["difference"], Decimal("0.00"))
+        self.assertEqual(
+            reconciled["raw_revenue"],
+            reconciled["clean_revenue"] + reconciled["held_back_revenue"])
+        self.assertEqual(
+            sum(p["revenue"] for p in product_totals(result["clean"])),
+            reconciled["clean_revenue"])
+        self.assertEqual(
+            sum(c["revenue"] for c in customer_totals(result["clean"])),
+            reconciled["clean_revenue"])
+        self.assertEqual(
+            sum(m["revenue"] for m in revenue_by_month(result["clean"])),
+            reconciled["clean_revenue"])
+
+
+if __name__ == "__main__":
+    unittest.main()

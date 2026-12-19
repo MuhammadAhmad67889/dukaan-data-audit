@@ -14,9 +14,12 @@ import csv
 import hashlib
 import io
 import json
+import re
 from collections import Counter
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from functools import lru_cache
+from typing import Iterable, Sequence
 
 CENT = Decimal("0.01")
 ZERO = Decimal("0.00")
@@ -51,6 +54,7 @@ REASON_LABELS = {
     "zero_or_negative_price": "Price is zero or negative",
     "unreadable_price": "Price cannot be read",
     "unreadable_date": "Date cannot be read",
+    "partial_row": "Row has missing or extra fields",
     "exact_duplicate": "Exact duplicate of an earlier row",
 }
 
@@ -61,7 +65,7 @@ class AuditInputError(ValueError):
 
 # --- Ingestion -------------------------------------------------------
 
-def canonical_columns(fieldnames):
+def canonical_columns(fieldnames: Sequence[str] | None) -> dict:
     """Map header names to canonical ones, or raise with what is missing."""
     if not fieldnames or not any(name and name.strip() for name in fieldnames):
         raise AuditInputError("The file has no header row.")
@@ -84,7 +88,7 @@ def canonical_columns(fieldnames):
     return mapping
 
 
-def parse_csv_text(text):
+def parse_csv_text(text: str | None) -> list[dict]:
     """CSV text to a list of row dicts with canonical column names.
 
     Handles a UTF-8 BOM and comma/semicolon/tab delimiters. Blank
@@ -100,69 +104,291 @@ def parse_csv_text(text):
     mapping = canonical_columns(reader.fieldnames)
     rows = []
     for raw in reader:
-        if raw is None or all(not str(v or "").strip() for v in raw.values()):
+        if raw is None or _is_blank_row(raw):
             continue
         row = {mapping[name]: (value if value is not None else "")
                for name, value in raw.items() if name in mapping}
+        # DictReader puts surplus fields under the None key and fills
+        # missing trailing fields with None. Marking the row here is
+        # the only way the rules can still tell a short row apart
+        # from one whose last field is simply empty.
+        extra_fields = raw.get(None)
+        if extra_fields is not None or any(
+                value is None for value in raw.values()):
+            row["_partial_row"] = True
+            if extra_fields is not None:
+                row["_extra_fields"] = list(extra_fields)
         rows.append(row)
     if not rows:
         raise AuditInputError("The file has a header but no data rows.")
     return rows
 
 
-def read_rows(path):
+def _is_blank_row(raw: dict) -> bool:
+    for value in raw.values():
+        values = value if isinstance(value, list) else [value]
+        if any(str(item or "").strip() for item in values):
+            return False
+    return True
+
+
+def read_rows(path: str) -> list[dict]:
     with open(path, newline="", encoding="utf-8-sig") as handle:
         return parse_csv_text(handle.read())
 
 
-def read_decimal(value):
+# No real quantity or unit price is near a quadrillion. Anything
+# bigger is a broken export (or 1e999), and calling it unreadable
+# keeps the money maths from blowing up when it rounds to cents.
+MAX_READABLE_MAGNITUDE = Decimal("1e15")
+CURRENCY_SYMBOLS = "£$€"
+
+
+def read_decimal(value: object) -> Decimal | None:
     """Return the Decimal in a cell, or None when it cannot be read.
 
     Messy cells are what this audit exists to flag, so a blank or
-    unreadable value must become a reason, never a crash.
+    unreadable value must become a reason, never a crash. Accepted
+    shapes: an optional £, $ or € at either end, thousands
+    separators, accounting parentheses for a negative, and a decimal
+    comma where it cannot be a thousands separator (12,50 and
+    1.234,56). A lone comma with exactly three digits after it stays
+    a thousands separator (1,234 is 1234), because that is how these
+    exports have always read here; 0,123 is the exception, since a
+    thousands group never starts with a lone zero.
     """
-    try:
-        number = Decimal(str(value).strip().replace(",", ""))
-    except (InvalidOperation, AttributeError, ValueError):
+    if value is None:
         return None
-    return number if number.is_finite() else None
+    text = str(value).strip()
+    # Checked before the cache, so a huge cell is never stored in it.
+    return _read_decimal_text(text) if len(text) <= 64 else None
+
+
+@lru_cache(maxsize=8192)
+def _read_decimal_text(text: str) -> Decimal | None:
+    # Cached because the same prices and quantities repeat for
+    # nearly every row of a large file.
+    if not text or len(text) > 64:
+        return None
+    negative = False
+    if text.startswith("(") and text.endswith(")"):
+        # Accounting style: (12.50) is -12.50. A sign inside the
+        # parentheses would be a double negative, so reject it below.
+        negative = True
+        text = text[1:-1].strip()
+        if not text or text[0] in "+-":
+            return None
+    text, sign = _strip_sign(text)
+    if sign is None:
+        return None
+    negative = negative or sign
+    text = _strip_currency(text)
+    if text is None:
+        return None
+    # Forms like £-5 put the sign after the symbol.
+    text, sign = _strip_sign(text)
+    if sign is None or (sign and negative):
+        return None
+    negative = negative or sign
+    number = _parse_number_core(text)
+    if number is None:
+        return None
+    if negative:
+        number = -number
+    if not number.is_finite() or abs(number) > MAX_READABLE_MAGNITUDE:
+        return None
+    return number
+
+
+def _strip_sign(text: str) -> tuple[str, bool | None]:
+    """Split off one leading sign; None means a second sign followed."""
+    if text[:1] not in ("+", "-"):
+        return text, False
+    rest = text[1:].strip()
+    if rest[:1] in ("+", "-"):
+        return text, None
+    return rest, text[0] == "-"
+
+
+def _strip_currency(text: str) -> str | None:
+    """Remove one currency symbol from either end, or reject two."""
+    starts = text[:1] in CURRENCY_SYMBOLS and bool(text)
+    ends = text[-1:] in CURRENCY_SYMBOLS and bool(text)
+    if starts and ends:
+        return None
+    if starts:
+        return text[1:].strip()
+    if ends:
+        return text[:-1].strip()
+    return text
+
+
+def _parse_number_core(text: str) -> Decimal | None:
+    """Digits with separators to a Decimal, with no sign or symbol."""
+    if not text or not any(char.isdigit() for char in text):
+        return None
+    if "e" in text or "E" in text:
+        # Scientific notation only in its plain form, so 1,5e3 is not
+        # silently read two different ways.
+        if not re.fullmatch(r"(\d+(\.\d*)?|\.\d+)[eE][+-]?\d+", text):
+            return None
+        return _to_decimal(text)
+    decimal_separator = _decimal_separator(text)
+    if decimal_separator is None:
+        integer_part, fraction_part = text, ""
+    else:
+        integer_part, _, fraction_part = text.rpartition(decimal_separator)
+        if fraction_part and not fraction_part.isdigit():
+            return None
+    integer_digits = _integer_digits(integer_part)
+    if integer_digits is None:
+        return None
+    if not integer_digits and not fraction_part:
+        return None
+    return _to_decimal((integer_digits or "0") + "." + (fraction_part or "0"))
+
+
+def _decimal_separator(text: str) -> str | None:
+    """Which of '.' and ',' is the decimal point, if either is.
+
+    With both present the last one is the decimal point and the
+    other groups thousands (1,234.56 and 1.234,56). A single dot is
+    always decimal, as before. A single comma is decimal only when
+    it cannot be grouping thousands.
+    """
+    if "." in text and "," in text:
+        return "." if text.rfind(".") > text.rfind(",") else ","
+    if text.count(".") == 1:
+        return "."
+    if text.count(",") == 1:
+        before, after = text.split(",")
+        before_digits = before.replace(" ", "").replace("\u00a0", "")
+        if len(after) == 3 and after.isdigit() \
+                and 1 <= len(before_digits) <= 3 \
+                and before_digits.isdigit() \
+                and not before_digits.startswith("0"):
+            return None  # 1,234 groups thousands, as it always has
+        return ","
+    return None
+
+
+def _integer_digits(text: str) -> str | None:
+    """Validate thousands grouping and return the plain digits.
+
+    Groups must be real groups (1,234,567 or the Indian 12,34,567),
+    so a mistyped 12,34,56 is unreadable instead of quietly becoming
+    123456. Spaces group thousands too, as in 1 234,56.
+    """
+    if not text:
+        return ""
+    separators = [char for char in ",. \u00a0\u202f" if char in text]
+    if not separators:
+        return text if text.isdigit() else None
+    if len(separators) > 1:
+        return None
+    groups = text.split(separators[0])
+    if not all(group.isdigit() for group in groups):
+        return None
+    western = 1 <= len(groups[0]) <= 3 and all(
+        len(group) == 3 for group in groups[1:])
+    indian = separators[0] == "," and len(groups[-1]) == 3 and all(
+        len(group) == 2 for group in groups[1:-1]) \
+        and 1 <= len(groups[0]) <= 2
+    if not (western or indian):
+        return None
+    return "".join(groups)
+
+
+def _to_decimal(text: str) -> Decimal | None:
+    try:
+        return Decimal(text)
+    except (InvalidOperation, ValueError, OverflowError):
+        return None
 
 
 # Backwards-compatible name used by earlier callers.
 read_number = read_decimal
 
 
-def clean_customer_id(value):
+def clean_customer_id(value: object) -> str:
     """'17850.0' from a spreadsheet export is customer 17850."""
-    text = str(value or "").strip()
+    return _clean_customer_text(str(value or "").strip())
+
+
+@lru_cache(maxsize=8192)
+def _clean_customer_text(text: str) -> str:
+    # Cached: the same customer ids repeat across a large file.
     if text.endswith(".0") and text[:-2].isdigit():
         return text[:-2]
     return text
 
 
+# Slash dates are ambiguous, so the order below is the rule:
+# month-first wins (01/02/2026 is 2 January), and day-first is only
+# reached when month-first cannot be a date (13/02/2026). That order
+# predates the other formats here and changing it would move rows
+# between months, so it stays.
 DATE_FORMATS = (
-    "%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d",
+    "%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f",
+    "%Y-%m-%d",
+    "%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f",
+    "%Y-%m-%dT%H:%M%z", "%Y-%m-%dT%H:%M:%S%z",
+    "%Y-%m-%dT%H:%M:%S.%f%z",
+    "%Y-%m-%d %H:%M%z", "%Y-%m-%d %H:%M:%S%z",
+    "%Y/%m/%d %H:%M", "%Y/%m/%d %H:%M:%S", "%Y/%m/%d",
+    "%d-%b-%Y %H:%M", "%d-%b-%Y %H:%M:%S", "%d-%b-%Y",
+    "%d-%B-%Y %H:%M", "%d-%B-%Y",
     "%m/%d/%Y %H:%M", "%m/%d/%Y", "%d/%m/%Y %H:%M", "%d/%m/%Y",
 )
 
 
-def read_date(value):
-    """Return the date in a cell, or None when it cannot be read."""
+def read_date(value: object) -> datetime | None:
+    """Return the date in a cell, or None when it cannot be read.
+
+    A timezone offset is accepted but not applied: the date counts
+    as written, because the shop's day is the day on the invoice,
+    and mixing offset-aware and plain dates would break comparisons
+    between rows of the same file.
+    """
     text = str(value or "").strip()
+    return _read_date_text(text) if len(text) <= 40 else None
+
+
+@lru_cache(maxsize=8192)
+def _read_date_text(text: str) -> datetime | None:
+    # Cached for the same reason as prices: dates repeat all file.
     for date_format in DATE_FORMATS:
         try:
-            return datetime.strptime(text, date_format)
+            parsed = datetime.strptime(text, date_format)
         except ValueError:
             continue
+        return parsed.replace(tzinfo=None)
     return None
 
 
 # --- Rules -----------------------------------------------------------
 
-def find_reasons(row, seen_rows):
+REASON_ORDER = {reason: index for index, reason in enumerate(REASON_LABELS)}
+
+
+def _duplicate_field(row: dict, name: str) -> str:
+    return _duplicate_text(str(row.get(name) or ""), name == "CustomerID")
+
+
+@lru_cache(maxsize=16384)
+def _duplicate_text(text: str, is_customer: bool) -> str:
+    # Cached: descriptions and codes repeat across a large file.
+    collapsed = " ".join(text.split())
+    return clean_customer_id(collapsed) if is_customer else collapsed
+
+
+def find_reasons(row: dict, seen_rows: set) -> list[str]:
     reasons = []
     invoice_no = str(row.get("InvoiceNo") or "").strip()
-    is_cancellation = invoice_no.upper().startswith("C")
+    # Only C followed by a digit is a cancellation (C536379). An
+    # invoice like CUST-1 is an ordinary invoice that starts with C.
+    is_cancellation = len(invoice_no) > 1 \
+        and invoice_no[0] in "Cc" and invoice_no[1].isdigit()
     if not invoice_no:
         reasons.append("missing_invoice")
     elif is_cancellation:
@@ -190,19 +416,30 @@ def find_reasons(row, seen_rows):
     if read_date(row.get("InvoiceDate")) is None:
         reasons.append("unreadable_date")
 
+    if row.get("_partial_row"):
+        reasons.append("partial_row")
+
     # Exact duplicate means every canonical field matches an earlier
     # row. Same invoice + product with different values is a normal
-    # repeated line, not a duplicate.
-    row_key = tuple(str(row.get(name) or "").strip() for name in REQUIRED_COLUMNS)
+    # repeated line, not a duplicate. Only spacing and the
+    # spreadsheet form of the customer id (17850.0 for 17850) are
+    # normalised; every other difference, letter case included,
+    # keeps rows apart.
+    row_key = tuple(_duplicate_field(row, name) for name in REQUIRED_COLUMNS)
+    if row.get("_partial_row"):
+        # A short row is not the same row as one whose last field is
+        # present but empty, and surplus fields are part of the row.
+        row_key += ("partial",) + tuple(
+            " ".join(str(field or "").split())
+            for field in row.get("_extra_fields") or ())
     if row_key in seen_rows:
         reasons.append("exact_duplicate")
     seen_rows.add(row_key)
 
-    order = list(REASON_LABELS)
-    return sorted(reasons, key=order.index)
+    return sorted(reasons, key=REASON_ORDER.__getitem__)
 
 
-def audit_rows(rows):
+def audit_rows(rows: Iterable[dict]) -> dict:
     """Split rows into clean and quarantined; every row lands once."""
     seen_rows = set()
     clean, quarantined = [], []
@@ -216,25 +453,32 @@ def audit_rows(rows):
     return {"clean": clean, "quarantined": quarantined}
 
 
-def dataset_fingerprint(rows):
+def dataset_fingerprint(rows: Iterable[dict]) -> str:
     """Short hash of the input, so a report can name what it audited."""
     digest = hashlib.sha256()
     for row in rows:
         digest.update("\x1f".join(
             str(row.get(name) or "") for name in REQUIRED_COLUMNS
         ).encode("utf-8"))
+        if row.get("_partial_row"):
+            # Only partial rows hash differently, so fingerprints of
+            # ordinary files stay what they were.
+            digest.update(b"\x1fpartial\x1f")
+            digest.update("\x1f".join(
+                str(field or "") for field in row.get("_extra_fields") or ()
+            ).encode("utf-8"))
         digest.update(b"\n")
     return digest.hexdigest()[:12]
 
 
-def count_reasons(quarantined):
+def count_reasons(quarantined: Iterable[dict]) -> dict:
     counts = Counter()
     for item in quarantined:
         counts.update(item["reasons"])
     return dict(counts)
 
 
-def summarize(result):
+def summarize(result: dict) -> dict:
     """Plain counts a shop owner can read at a glance."""
     return {
         "total_rows": len(result["clean"]) + len(result["quarantined"]),
@@ -246,16 +490,29 @@ def summarize(result):
 
 # --- Money and metrics (clean rows only) ------------------------------
 
-def row_revenue(row):
+def row_revenue(row: dict) -> Decimal | None:
     """Line money in cents-exact Decimal, or None if unreadable."""
-    quantity = read_decimal(row.get("Quantity"))
-    unit_price = read_decimal(row.get("UnitPrice"))
+    return _revenue_for(str(row.get("Quantity") or ""),
+                        str(row.get("UnitPrice") or ""))
+
+
+@lru_cache(maxsize=16384)
+def _revenue_for(quantity_text: str, price_text: str) -> Decimal | None:
+    # Cached: quantity/price pairs repeat, and every metric asks
+    # for the same line money again.
+    quantity = read_decimal(quantity_text)
+    unit_price = read_decimal(price_text)
     if quantity is None or unit_price is None:
         return None
-    return (quantity * unit_price).quantize(CENT, rounding=ROUND_HALF_UP)
+    try:
+        return (quantity * unit_price).quantize(CENT, rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        # Each side can be readable while their product is too large
+        # to round to cents; that row has no money value either.
+        return None
 
 
-def sales_summary(clean_rows):
+def sales_summary(clean_rows: Iterable[dict]) -> dict:
     """Revenue and repeat-customer numbers from the clean rows only.
 
     Held-back rows never reach these totals, so a cancellation, a
@@ -287,7 +544,7 @@ def sales_summary(clean_rows):
     }
 
 
-def reconciliation(result):
+def reconciliation(result: dict) -> dict:
     """Raw = clean + held back, each side summed independently.
 
     Summing held-back money directly (instead of raw minus clean)
@@ -305,9 +562,12 @@ def reconciliation(result):
                 money += revenue
         return money, unreadable
 
-    clean_money, _ = total(result["clean"])
-    held_money, unreadable = total(
+    clean_money, clean_unreadable = total(result["clean"])
+    held_money, held_unreadable = total(
         [item["row"] for item in result["quarantined"]])
+    # A clean row normally always has a money value; counting both
+    # sides keeps an overflow-sized clean row from passing silently.
+    unreadable = clean_unreadable + held_unreadable
     raw_money = clean_money + held_money
     difference = raw_money - clean_money - held_money
     return {
@@ -320,7 +580,7 @@ def reconciliation(result):
     }
 
 
-def customer_totals(clean_rows):
+def customer_totals(clean_rows: Iterable[dict]) -> list[dict]:
     """Clean revenue and order count per customer, biggest first."""
     totals = {}
     for row in clean_rows:
@@ -347,7 +607,7 @@ def customer_totals(clean_rows):
     return sorted(customers, key=lambda c: (-c["revenue"], c["customer_id"]))
 
 
-def product_totals(clean_rows):
+def product_totals(clean_rows: Iterable[dict]) -> list[dict]:
     """Clean revenue and units per product, biggest revenue first.
 
     Grouped by stock code, keeping the first description seen. Held-
@@ -373,7 +633,7 @@ def product_totals(clean_rows):
     return sorted(products, key=lambda p: (-p["revenue"], p["stock_code"]))
 
 
-def revenue_by_month(clean_rows):
+def revenue_by_month(clean_rows: Iterable[dict]) -> list[dict]:
     months = {}
     for row in clean_rows:
         date = read_date(row.get("InvoiceDate"))
@@ -383,7 +643,7 @@ def revenue_by_month(clean_rows):
     return [{"month": m, "revenue": months[m]} for m in sorted(months)]
 
 
-def revenue_by_country(clean_rows):
+def revenue_by_country(clean_rows: Iterable[dict]) -> list[dict]:
     countries = {}
     for row in clean_rows:
         country = str(row.get("Country") or "").strip() or "Unknown"
@@ -395,7 +655,7 @@ def revenue_by_country(clean_rows):
 
 # --- RFM ---------------------------------------------------------------
 
-def score_by_rank(values, higher_is_better):
+def score_by_rank(values: Sequence, higher_is_better: bool) -> dict:
     """Score each value 1 to 5 by where it ranks among the others.
 
     Equal values get the same score. Ranking inside the file, instead
@@ -404,18 +664,23 @@ def score_by_rank(values, higher_is_better):
     """
     # Percentile of customers strictly worse than this value. Ranking
     # distinct values instead would call everyone with one order
-    # "average" when most customers have exactly one order.
-    if len(set(values)) == 1:
-        return {values[0]: 3}  # nobody is better or worse than anyone
+    # "average" when most customers have exactly one order. Counting
+    # each distinct value once and walking them in order gives the
+    # same worse-than counts without comparing every pair.
+    counts = Counter(values)
+    if len(counts) <= 1:
+        return {value: 3 for value in counts}  # nobody is better or worse
     scores = {}
-    for value in set(values):
-        worse = sum(1 for other in values
-                    if (other < value if higher_is_better else other > value))
+    below = 0
+    for value in sorted(counts):
+        worse = below if higher_is_better \
+            else len(values) - below - counts[value]
         scores[value] = 1 + round(4 * worse / max(len(values) - 1, 1))
+        below += counts[value]
     return scores
 
 
-def segment_name(recency_score, frequency_score):
+def segment_name(recency_score: int, frequency_score: int) -> str:
     if recency_score >= 4 and frequency_score >= 4:
         return "champion"
     if frequency_score >= 4:
@@ -429,7 +694,7 @@ def segment_name(recency_score, frequency_score):
     return "regular"
 
 
-def customer_rfm(clean_rows):
+def customer_rfm(clean_rows: Iterable[dict]) -> list[dict]:
     """Recency, frequency and money per customer, clean rows only.
 
     Recency counts days back from the day after the newest clean
@@ -478,7 +743,7 @@ def customer_rfm(clean_rows):
     return sorted(rows, key=lambda r: (-r["monetary"], r["customer_id"]))
 
 
-def rfm_segments(rfm_rows):
+def rfm_segments(rfm_rows: Iterable[dict]) -> list[dict]:
     """Customer count and clean revenue per segment, biggest first."""
     segments = {}
     for row in rfm_rows:
@@ -494,7 +759,7 @@ def rfm_segments(rfm_rows):
 
 # --- Exports -----------------------------------------------------------
 
-def safe_cell(value):
+def safe_cell(value: object) -> str:
     """Stop spreadsheet formula injection in exported CSVs.
 
     A description starting with =, +, - or @ would run as a formula
@@ -506,7 +771,7 @@ def safe_cell(value):
     return text
 
 
-def rows_to_csv(rows, extra_columns=()):
+def rows_to_csv(rows: Iterable[dict], extra_columns: Sequence[str] = ()) -> str:
     output = io.StringIO()
     fieldnames = list(REQUIRED_COLUMNS) + list(extra_columns)
     writer = csv.DictWriter(output, fieldnames=fieldnames, extrasaction="ignore")
@@ -516,28 +781,28 @@ def rows_to_csv(rows, extra_columns=()):
     return output.getvalue()
 
 
-def clean_csv(result):
+def clean_csv(result: dict) -> str:
     return rows_to_csv(result["clean"])
 
 
-def quarantine_csv(result):
+def quarantine_csv(result: dict) -> str:
     rows = [{**item["row"], "source_row": item["source_row"],
              "reasons": "; ".join(item["reasons"])}
             for item in result["quarantined"]]
     return rows_to_csv(rows, extra_columns=("source_row", "reasons"))
 
 
-def write_quarantine(path, quarantined):
+def write_quarantine(path: str, quarantined: Iterable[dict]) -> None:
     with open(path, "w", newline="", encoding="utf-8") as handle:
         handle.write(quarantine_csv({"quarantined": quarantined}))
 
 
-def write_clean(path, clean_rows):
+def write_clean(path: str, clean_rows: Iterable[dict]) -> None:
     with open(path, "w", newline="", encoding="utf-8") as handle:
         handle.write(clean_csv({"clean": clean_rows}))
 
 
-def audit_report(rows, result):
+def audit_report(rows: Iterable[dict], result: dict) -> dict:
     """Machine-readable report; money as strings so cents survive."""
     def money(value):
         return format(value, ".2f")
@@ -578,7 +843,7 @@ def audit_report(rows, result):
 
 # --- Plain-text formatting for the CLI --------------------------------
 
-def format_summary(summary):
+def format_summary(summary: dict) -> str:
     lines = [f"Total rows: {summary['total_rows']}",
              f"Clean rows: {summary['clean_rows']}",
              f"Held back: {summary['quarantined_rows']}"]
@@ -587,7 +852,7 @@ def format_summary(summary):
     return "\n".join(lines)
 
 
-def format_sales_summary(sales):
+def format_sales_summary(sales: dict) -> str:
     return "\n".join([
         "Clean sales only:",
         f"  Revenue: {sales['revenue']:.2f}",
@@ -598,7 +863,7 @@ def format_sales_summary(sales):
     ])
 
 
-def format_reconciliation(reconciled):
+def format_reconciliation(reconciled: dict) -> str:
     lines = [
         "Reconciliation:",
         f"  Raw revenue: {reconciled['raw_revenue']:.2f}",
@@ -614,14 +879,14 @@ def format_reconciliation(reconciled):
     return "\n".join(lines)
 
 
-def format_customer_totals(customers):
+def format_customer_totals(customers: Iterable[dict]) -> str:
     lines = ["Customers, clean rows only:"]
     lines += [f"  {c['customer_id']}: {c['revenue']:.2f} from {c['orders']} order(s)"
               for c in customers]
     return "\n".join(lines)
 
 
-def format_product_totals(products):
+def format_product_totals(products: Iterable[dict]) -> str:
     lines = ["Products, clean rows only:"]
     for product in products:
         name = product["description"] or product["stock_code"]
@@ -630,7 +895,7 @@ def format_product_totals(products):
     return "\n".join(lines)
 
 
-def format_customer_rfm(customers):
+def format_customer_rfm(customers: Sequence[dict]) -> str:
     lines = ["Customer RFM, clean rows only:"]
     if customers and customers[0].get("reference_date"):
         lines.append(f"  (recency measured back from {customers[0]['reference_date']}, "
@@ -647,7 +912,7 @@ def format_customer_rfm(customers):
     return "\n".join(lines)
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Audit a sales CSV: clean rows, held-back rows with "
                     "reasons, and money that reconciles.")
